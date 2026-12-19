@@ -48,12 +48,13 @@ pub struct Clock {
     /// frame period later.
     #[serde(default)]
     pub gate_start_edges: bool,
-    /// A frame whose receiver raster changed after it began carries no RAW:
-    /// armed RAW channels latch at the end of the next frame, the first to
-    /// run at that raster from its start. An exposure frame's RAW is read out
-    /// before its edge, so it lands with that edge.
+    /// With a value, a frame whose receiver raster changed after it began
+    /// carries no RAW: armed RAW channels latch at the end of the next frame,
+    /// the first to run at that raster from its start. An exposure frame's
+    /// RAW is read out before the frame ends: its completion interrupt comes
+    /// this many ticks before the frame's edge.
     #[serde(default)]
-    pub raw_from_whole_raster_frames: bool,
+    pub exposure_raw_lead_ticks: Option<u64>,
 }
 
 #[derive(Clone, Deserialize)]

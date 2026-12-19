@@ -948,9 +948,11 @@ pub struct NativeImageInputInputsClock {
     /// A phase gate that turns on starts a sensor frame at once.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub gate_start_edges: bool,
-    /// A frame whose receiver raster changed after it began carries no RAW.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub raw_from_whole_raster_frames: bool,
+    /// With a value, a frame whose raster changed after it began carries no
+    /// RAW, and an exposure frame's RAW completes this many ticks before its
+    /// edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exposure_raw_lead_ticks: Option<u64>,
 }
 
 /// Declared NativeImageInputInputs startup inputs and execution limits.

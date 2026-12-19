@@ -22814,16 +22814,21 @@
         "companion_secondary": {
           "type": "boolean"
         },
+        "exposure_raw_lead_ticks": {
+          "description": "With a value, a frame whose raster changed after it began carries no\nRAW, and an exposure frame's RAW completes this many ticks before its\nedge.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
         "gate_start_edges": {
           "description": "A phase gate that turns on starts a sensor frame at once.",
           "type": "boolean"
         },
         "mode": {
           "$ref": "#/$defs/NativeImageInputInputsClockMode"
-        },
-        "raw_from_whole_raster_frames": {
-          "description": "A frame whose receiver raster changed after it began carries no RAW.",
-          "type": "boolean"
         },
         "secondary": {
           "type": "boolean"

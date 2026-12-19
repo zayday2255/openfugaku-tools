@@ -1592,8 +1592,9 @@ fn exr2_construction_declares_the_xe2s_still_chain() {
         json!([0x0c, 0x2c])
     );
     // X-E2S kit 65 (CL): the frame whose raster changed to the still's ends
-    // without a RAW; the still's RAW comes from the frame after it.
-    assert_eq!(input["options"]["clock"]["raw_from_whole_raster_frames"], true);
+    // without a RAW; the still's RAW comes from the frame after it and
+    // completes 0.22 ms before that frame's irq 41.
+    assert_eq!(input["options"]["clock"]["exposure_raw_lead_ticks"], 2640);
 }
 
 #[test]

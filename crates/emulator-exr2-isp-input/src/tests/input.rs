@@ -198,7 +198,7 @@ fn the_enable_bit_alone_clocks_the_primary_source() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, input_wiring()).unwrap();
     for (o, v) in [(0x48, 1), (0x38c, 0x2)] {
@@ -347,7 +347,7 @@ fn phase_clock_coalesces_irqs_but_preserves_physical_edges() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let w = input_wiring();
     let edges = w.edges.clone();
@@ -391,7 +391,7 @@ fn another_source_joins_the_scan_edge_and_command_dma_does_not_pause_it() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let w = input_wiring();
     let edges = w.edges.clone();
@@ -457,7 +457,7 @@ fn physical_sensor_latch_and_both_input_sources_share_one_edge() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, w).unwrap();
     let mut h = TestHost::new();
@@ -576,7 +576,7 @@ fn sensor_frames_after_a_drive_mode_change_raise_no_edge() {
         secondary: false,
         companion_secondary: false,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, w).unwrap();
     let mut h = TestHost::new();
@@ -617,7 +617,7 @@ fn the_frame_that_latches_a_raster_runs_at_its_length() {
         secondary: false,
         companion_secondary: false,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, w).unwrap();
     let mut h = TestHost::new();
@@ -681,7 +681,7 @@ fn a_global_reset_frame_ends_without_a_phase_0_edge() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, w).unwrap();
     let mut h = TestHost::new();
@@ -749,7 +749,7 @@ fn a_global_reset_frame_ends_without_a_phase_0_edge() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: true,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, w).unwrap();
     let mut h = TestHost::new();
@@ -805,7 +805,7 @@ fn an_exposure_frame_carrying_a_raw_ends_after_its_readout() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: true,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, w).unwrap();
     let mut h = TestHost::new();
@@ -857,7 +857,7 @@ fn a_frame_whose_raster_changed_carries_no_raw() {
     // completed at the end of the 82.8 ms frame after it (raw-done 224.44 ms,
     // irq 41 224.66 ms), for the first still and every burst frame alike.
     use std::sync::{Arc, Mutex};
-    let raw_irqs = |raw_from_whole_raster_frames: bool, raster_before_frame: bool| {
+    let raw_irqs = |exposure_raw_lead_ticks: Option<u64>, raster_before_frame: bool| {
         let (mut sensor, _) = curtain_sensor(
             vec![0x2c],
             Some(fujimod_emulator_parts_sensor::xtrans16::Curtains {
@@ -880,7 +880,7 @@ fn a_frame_whose_raster_changed_carries_no_raw() {
             secondary: true,
             companion_secondary: true,
             gate_start_edges: true,
-            raw_from_whole_raster_frames,
+            exposure_raw_lead_ticks,
         });
         let mut d = ImageInput::new(o, w).unwrap();
         let mut h = TestHost::new();
@@ -910,7 +910,7 @@ fn a_frame_whose_raster_changed_carries_no_raw() {
         ] {
             write(&mut d, &mut h, 0xfff10000 + offset, value);
         }
-        let mut raw = vec![];
+        let (mut raw, mut edges) = (vec![], vec![]);
         for tick in 4..40 {
             h.irqs.clear();
             write(&mut d, &mut h, 0xfff10388, 0);
@@ -919,17 +919,23 @@ fn a_frame_whose_raster_changed_carries_no_raw() {
             if h.irqs.contains(&(0, 36)) {
                 raw.push(tick);
             }
+            if h.irqs.contains(&(1, 41)) {
+                edges.push(tick);
+            }
         }
-        raw
+        (raw, edges)
     };
     // The frame begun at tick 3 changed raster and ends at tick 13 with no
     // RAW. The exposure frame after it carries the RAW, read out by its end
-    // at tick 23: the RAW interrupt comes with that edge.
-    assert_eq!(raw_irqs(true, false), [24]);
+    // at tick 23: the RAW interrupt lands with that edge, and the edge's
+    // irq 41 follows it by the declared lead.
+    let (raw, edges) = raw_irqs(Some(2), false);
+    assert_eq!(raw, [24]);
+    assert!(edges.contains(&13) && edges.contains(&26) && !edges.contains(&23), "{edges:?}");
     // Without the option the changed frame carries the RAW.
-    assert_eq!(raw_irqs(false, false), [18]);
+    assert_eq!(raw_irqs(None, false).0, [18]);
     // A frame begun at the still's raster carries it.
-    assert_eq!(raw_irqs(true, true), [18]);
+    assert_eq!(raw_irqs(Some(2), true).0, [18]);
 }
 #[test]
 fn a_gate_turning_on_starts_a_synced_sensor_frame() {
@@ -957,7 +963,7 @@ fn a_gate_turning_on_starts_a_synced_sensor_frame() {
             secondary: true,
             companion_secondary: true,
             gate_start_edges: true,
-            raw_from_whole_raster_frames: false,
+            exposure_raw_lead_ticks: None,
         });
         let mut d = ImageInput::new(o, w).unwrap();
         let mut h = TestHost::new();
@@ -1088,7 +1094,7 @@ fn a_selection_joining_the_first_sensor_frame_counts_from_its_start() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: true,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, w).unwrap();
     let mut h = TestHost::new();
@@ -1138,7 +1144,7 @@ fn register_sources_can_explicitly_follow_a_synthetic_sensor_without_input_enabl
         secondary: true,
         companion_secondary: false,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, w).unwrap();
     let mut h = TestHost::new();
@@ -1192,7 +1198,7 @@ fn explicit_sensor_clock_refuses_missing_sources_and_unused_periodic_fields() {
         secondary: true,
         companion_secondary: false,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     assert!(ImageInput::new(options, input_wiring()).is_err());
     assert!(
@@ -2109,7 +2115,7 @@ fn source_mask_clock_keeps_line_geometry_out_of_the_frame_period() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, input_wiring()).unwrap();
     let mut h = TestHost::new();
@@ -2161,7 +2167,7 @@ fn physical_scan_period_changes_phase_edges_without_host_observation_effects() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let period = std::sync::Arc::new(std::sync::Mutex::new(10));
     let mut w = input_wiring();
@@ -2346,7 +2352,7 @@ fn record_phase_has_an_independent_register_gated_frame_edge() {
         secondary: true,
         companion_secondary: true,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, input_wiring()).unwrap();
     write(&mut d, &mut h, 0xfff10048, 1);
@@ -2448,7 +2454,7 @@ fn started_comparators_fire_once_at_their_frame_point_and_release_the_curtains()
         secondary: false,
         companion_secondary: false,
         gate_start_edges: false,
-        raw_from_whole_raster_frames: false,
+        exposure_raw_lead_ticks: None,
     });
     let mut d = ImageInput::new(o, w).unwrap();
     let mut h = TestHost::new();

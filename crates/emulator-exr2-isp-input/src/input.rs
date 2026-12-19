@@ -81,6 +81,9 @@ struct State {
     /// an exposure frame (no phase-0 edge).
     #[serde(default)]
     readout_edge: Option<(FrameEdge, bool)>,
+    /// Earliest tick at which the held edge follows its landed RAW.
+    #[serde(default)]
+    readout_edge_due: Option<u64>,
     /// Guest tick at which each started comparator reaches its point in the
     /// sensor frame. Firing clears its started bit (16) and drives its output.
     #[serde(default)]
@@ -173,6 +176,7 @@ impl ImageInput {
                 raw3_dma: Transfer::default(),
                 raw_origins: Default::default(),
                 readout_edge: None,
+                readout_edge_due: None,
                 comparator_due: [None; 6],
             },
             options,
@@ -781,11 +785,11 @@ impl ImageInput {
             .as_ref()
             .is_some_and(|c| c.gate_start_edges)
     }
-    fn raw_from_whole_raster_frames(&self) -> bool {
+    fn exposure_raw_lead(&self) -> Option<u64> {
         self.options
             .clock
             .as_ref()
-            .is_some_and(|c| c.raw_from_whole_raster_frames)
+            .and_then(|c| c.exposure_raw_lead_ticks)
     }
     fn publish_grid(&self) -> Result<(), String> {
         if let Some(grid) = &self.wiring.statistics_grid {
@@ -1084,13 +1088,16 @@ impl ImageInput {
             // without a RAW. Each still's RAW completed at the end of the
             // 82.8 ms frame after it (224.44 ms), the first still and every
             // burst frame alike.
-            let carries_raw = !self.raw_from_whole_raster_frames()
-                || self.state.frame_raster.is_none_or(|start| start == raster);
+            let lead = self.exposure_raw_lead();
+            let carries_raw =
+                lead.is_none() || self.state.frame_raster.is_none_or(|start| start == raster);
             self.state.frame_start = Some((global_reset, raster));
             self.state.frame_raster = Some(raster);
             // Kit 65: the exposure frame's RAW was read out before the frame
-            // ended, completing 0.21-0.22 ms before its irq 41.
-            let raw_ticks = if self.raw_from_whole_raster_frames() && exposure_frame {
+            // ended, completing 0.21-0.22 ms before its irq 41. It lands at
+            // once and the edge follows it by the declared lead.
+            let early_readout = lead.filter(|_| exposure_frame);
+            let raw_ticks = if early_readout.is_some() {
                 1
             } else {
                 self.options.raw_dma_ticks
@@ -1130,6 +1137,9 @@ impl ImageInput {
                     .unwrap();
                 if idle && self.state.dma.deadline().is_some() && at_readout_end {
                     self.state.readout_edge = Some((edge, exposure_frame));
+                    self.state.readout_edge_due = early_readout
+                        .map(|lead| due(cx.now(), raw_ticks + lead))
+                        .transpose()?;
                 } else {
                     self.publish_frame_edge(edge, exposure_frame, cx)?;
                 }
@@ -1148,8 +1158,10 @@ impl ImageInput {
         // The held capture frame ends when its RAW readout lands, after the
         // RAW completion interrupt above.
         if self.state.dma.deadline().is_none()
+            && self.state.readout_edge_due.is_none_or(|t| now >= t)
             && let Some((edge, exposure_frame)) = self.state.readout_edge.take()
         {
+            self.state.readout_edge_due = None;
             self.publish_frame_edge(FrameEdge { tick: now, ..edge }, exposure_frame, cx)?;
         }
         if self.state.raw3_dma.write(cx)? {
@@ -1276,13 +1288,14 @@ impl Device for ImageInput {
             raw3_dma,
             raw_origins,
             readout_edge,
+            readout_edge_due,
             comparator_due,
         } = &self.state;
         let state = serde_json::json!({"r":r,"reset":reset,"command_due":command_due,"command_armed":command_armed,
             "raw_exposure":raw_exposure,"command_done":command_done,"command_bytes":fujimod_emulator_devices::state::bytes(command_bytes),"phases":phases,
             "phase_due":phase_due,"phase_pending":phase_pending,"phase_period":phase_period,"sensor_due":sensor_due,"gated_frame":gated_frame,"frame_start":frame_start,"frame_raster":frame_raster,"frame_tick":frame_tick,"capture_ack":capture_ack,
             "capture_irq_sent":capture_irq_sent,"raw3_ack":raw3_ack,"raw3_irq_sent":raw3_irq_sent,
-            "readback_due":readback_due,"stop_due":stop_due,"dma":dma.fingerprint(),"raw3_dma":raw3_dma.fingerprint(),"raw_origins":raw_origins,"readout_edge":readout_edge,"comparator_due":comparator_due});
+            "readback_due":readback_due,"stop_due":stop_due,"dma":dma.fingerprint(),"raw3_dma":raw3_dma.fingerprint(),"raw_origins":raw_origins,"readout_edge":readout_edge,"readout_edge_due":readout_edge_due,"comparator_due":comparator_due});
         let sensor = self.wiring.sensor.as_ref().map(|s| s.fingerprint());
         let outputs = self
             .wiring
@@ -1371,6 +1384,7 @@ impl Device for ImageInput {
             .chain(s.sensor_due)
             .chain(s.dma.deadline())
             .chain(s.raw3_dma.deadline())
+            .chain(s.readout_edge.and(s.readout_edge_due))
             .chain(s.readback_due)
             .chain(s.stop_due)
             .chain(s.comparator_due.into_iter().flatten())

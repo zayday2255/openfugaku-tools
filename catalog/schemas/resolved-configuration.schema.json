@@ -22818,12 +22818,12 @@
           "description": "A phase gate that turns on starts a sensor frame at once.",
           "type": "boolean"
         },
-        "gated_frame_without_raw": {
-          "description": "A frame that a phase gate started carries no RAW.",
-          "type": "boolean"
-        },
         "mode": {
           "$ref": "#/$defs/NativeImageInputInputsClockMode"
+        },
+        "raw_from_whole_raster_frames": {
+          "description": "A frame whose receiver raster changed after it began carries no RAW.",
+          "type": "boolean"
         },
         "secondary": {
           "type": "boolean"

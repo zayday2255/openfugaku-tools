@@ -61,6 +61,10 @@ struct State {
     /// and the receiver raster (0x58) it began with.
     #[serde(default)]
     frame_start: Option<(bool, u32)>,
+    /// The receiver raster (0x58) the running frame began with, however it
+    /// began: at a sensor edge, on a gate selection or on a period change.
+    #[serde(default)]
+    frame_raster: Option<u32>,
     /// Guest tick at which the running sensor frame began.
     frame_tick: u64,
     capture_ack: bool,
@@ -157,6 +161,7 @@ impl ImageInput {
                 sensor_due,
                 gated_frame: false,
                 frame_start: None,
+                frame_raster: None,
                 frame_tick: 0,
                 capture_ack: false,
                 capture_irq_sent: false,
@@ -244,6 +249,7 @@ impl ImageInput {
                 self.state.sensor_due = Some(due(now, period)?);
                 self.state.gated_frame = false;
                 self.state.frame_tick = now;
+                self.state.frame_raster = Some(self.state.r[0x58 / 4] & 0x3fff);
             }
         }
         if self.uses_sensor_clock() {
@@ -766,6 +772,7 @@ impl ImageInput {
             self.state.gated_frame = true;
         }
         self.state.frame_tick = now;
+        self.state.frame_raster = Some(self.state.r[0x58 / 4] & 0x3fff);
         self.arm_comparators(now, now)
     }
     fn gate_start_edges(&self) -> bool {
@@ -774,11 +781,11 @@ impl ImageInput {
             .as_ref()
             .is_some_and(|c| c.gate_start_edges)
     }
-    fn gated_frame_without_raw(&self) -> bool {
+    fn raw_from_whole_raster_frames(&self) -> bool {
         self.options
             .clock
             .as_ref()
-            .is_some_and(|c| c.gated_frame_without_raw)
+            .is_some_and(|c| c.raw_from_whole_raster_frames)
     }
     fn publish_grid(&self) -> Result<(), String> {
         if let Some(grid) = &self.wiring.statistics_grid {
@@ -1070,13 +1077,18 @@ impl ImageInput {
                 .as_ref()
                 .is_some_and(|s| s.global_reset());
             let exposure_frame = !gated && self.state.frame_start == Some((true, raster));
+            // X-E2S kit 65 (camera, 1/15, CL): the raster changed to 3373 lines
+            // (0x27 = 0x43 at 117.85 ms) 1.0 ms into a free-running 1017-line
+            // frame, and stock armed the RAW channel with the source selection
+            // at 118.03 ms. That frame ended (irq 41 and 39 at 141.84 ms)
+            // without a RAW. Each still's RAW completed at the end of the
+            // 82.8 ms frame after it (224.44 ms), the first still and every
+            // burst frame alike.
+            let carries_raw = !self.raw_from_whole_raster_frames()
+                || self.state.frame_raster.is_none_or(|start| start == raster);
             self.state.frame_start = Some((global_reset, raster));
-            // X-E2S kit 65 (camera, 1/15, CL): stock arms the RAW channel with
-            // the source selection that starts a frame (118.03 ms), yet that
-            // frame ended (irq 41 and 39 at 141.84 ms) without a RAW. Each
-            // still's RAW completed at the end of the 82.8 ms frame after it
-            // (224.44 ms), the first still and every burst frame alike.
-            let latched = self.frame(cx, !(gated && self.gated_frame_without_raw()))?;
+            self.state.frame_raster = Some(raster);
+            let latched = self.frame(cx, carries_raw)?;
             // The frame that latches the receiver raster runs at that raster's
             // length (X-E2S card 64, 1/250 CL: the frame begun at 91.33 ms,
             // after the frame that changed raster, ended 82.8 ms later at
@@ -1245,6 +1257,7 @@ impl Device for ImageInput {
             sensor_due,
             gated_frame,
             frame_start,
+            frame_raster,
             frame_tick,
             capture_ack,
             capture_irq_sent,
@@ -1260,7 +1273,7 @@ impl Device for ImageInput {
         } = &self.state;
         let state = serde_json::json!({"r":r,"reset":reset,"command_due":command_due,"command_armed":command_armed,
             "raw_exposure":raw_exposure,"command_done":command_done,"command_bytes":fujimod_emulator_devices::state::bytes(command_bytes),"phases":phases,
-            "phase_due":phase_due,"phase_pending":phase_pending,"phase_period":phase_period,"sensor_due":sensor_due,"gated_frame":gated_frame,"frame_start":frame_start,"frame_tick":frame_tick,"capture_ack":capture_ack,
+            "phase_due":phase_due,"phase_pending":phase_pending,"phase_period":phase_period,"sensor_due":sensor_due,"gated_frame":gated_frame,"frame_start":frame_start,"frame_raster":frame_raster,"frame_tick":frame_tick,"capture_ack":capture_ack,
             "capture_irq_sent":capture_irq_sent,"raw3_ack":raw3_ack,"raw3_irq_sent":raw3_irq_sent,
             "readback_due":readback_due,"stop_due":stop_due,"dma":dma.fingerprint(),"raw3_dma":raw3_dma.fingerprint(),"raw_origins":raw_origins,"readout_edge":readout_edge,"comparator_due":comparator_due});
         let sensor = self.wiring.sensor.as_ref().map(|s| s.fingerprint());

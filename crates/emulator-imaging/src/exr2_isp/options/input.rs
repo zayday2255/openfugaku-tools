@@ -48,10 +48,11 @@ pub struct Clock {
     /// frame period later.
     #[serde(default)]
     pub gate_start_edges: bool,
-    /// A frame that a phase gate started carries no RAW: the RAW channels
-    /// latch at the end of the frame that follows it.
+    /// A frame whose receiver raster changed after it began carries no RAW:
+    /// armed RAW channels latch at the end of the next frame, the first to
+    /// run at that raster from its start.
     #[serde(default)]
-    pub gated_frame_without_raw: bool,
+    pub raw_from_whole_raster_frames: bool,
 }
 
 #[derive(Clone, Deserialize)]

@@ -1591,9 +1591,9 @@ fn exr2_construction_declares_the_xe2s_still_chain() {
         input["sensor"]["controls"]["options"]["synced_modes"],
         json!([0x0c, 0x2c])
     );
-    // X-E2S kit 65 (CL): the frame a source selection starts ends without a
-    // RAW; the still's RAW comes from the frame after it.
-    assert_eq!(input["options"]["clock"]["gated_frame_without_raw"], true);
+    // X-E2S kit 65 (CL): the frame whose raster changed to the still's ends
+    // without a RAW; the still's RAW comes from the frame after it.
+    assert_eq!(input["options"]["clock"]["raw_from_whole_raster_frames"], true);
 }
 
 #[test]

@@ -4779,6 +4779,7 @@ type NativeImageCombinationInputsClockKind = Literal["throughput"]
 class NativeImageInputInputsClock(TypedDict, total=False):
     companion_secondary: Required[bool]
     gate_start_edges: NotRequired[bool]
+    gated_frame_without_raw: NotRequired[bool]
     mode: Required[NativeImageInputInputsClockMode]
     secondary: Required[bool]
     source: Required[NativeImageInputInputsClockSource]

@@ -774,6 +774,12 @@ impl ImageInput {
             .as_ref()
             .is_some_and(|c| c.gate_start_edges)
     }
+    fn gated_frame_without_raw(&self) -> bool {
+        self.options
+            .clock
+            .as_ref()
+            .is_some_and(|c| c.gated_frame_without_raw)
+    }
     fn publish_grid(&self) -> Result<(), String> {
         if let Some(grid) = &self.wiring.statistics_grid {
             *grid.lock().map_err(|_| "input image grid poisoned")? = [
@@ -849,7 +855,10 @@ impl ImageInput {
     }
     /// Latch one sensor frame and start its RAW transfer. Returns whether the
     /// sensor delivered a valid frame; an invalid readout has no edge or DMA.
-    fn frame(&mut self, cx: &Cx<'_>) -> Result<bool, String> {
+    /// One sensor frame edge. `carries_raw` is false for the end of a frame
+    /// that cannot be read out as a RAW: the armed RAW channels wait for the
+    /// next edge.
+    fn frame(&mut self, cx: &Cx<'_>, carries_raw: bool) -> Result<bool, String> {
         self.sensor_timing()?;
         let Some(sensor) = &mut self.wiring.sensor else {
             return Ok(true);
@@ -874,7 +883,7 @@ impl ImageInput {
         // A cleared input window has no sample pairs to transfer. The channel
         // can already be enabled while the sensor continues clocking frames
         // and the receiver is being programmed for its next readout.
-        let window_programmed = r[0x14 / 4] != 0 || r[0x18 / 4] != 0;
+        let window_programmed = carries_raw && (r[0x14 / 4] != 0 || r[0x18 / 4] != 0);
         if window_programmed
             && r[1] & 1 != 0
             && r[0x35c / 4] & 1 != 0
@@ -1062,7 +1071,12 @@ impl ImageInput {
                 .is_some_and(|s| s.global_reset());
             let exposure_frame = !gated && self.state.frame_start == Some((true, raster));
             self.state.frame_start = Some((global_reset, raster));
-            let latched = self.frame(cx)?;
+            // X-E2S kit 65 (camera, 1/15, CL): stock arms the RAW channel with
+            // the source selection that starts a frame (118.03 ms), yet that
+            // frame ended (irq 41 and 39 at 141.84 ms) without a RAW. Each
+            // still's RAW completed at the end of the 82.8 ms frame after it
+            // (224.44 ms), the first still and every burst frame alike.
+            let latched = self.frame(cx, !(gated && self.gated_frame_without_raw()))?;
             // The frame that latches the receiver raster runs at that raster's
             // length (X-E2S card 64, 1/250 CL: the frame begun at 91.33 ms,
             // after the frame that changed raster, ended 82.8 ms later at

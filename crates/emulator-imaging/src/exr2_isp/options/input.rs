@@ -48,6 +48,10 @@ pub struct Clock {
     /// frame period later.
     #[serde(default)]
     pub gate_start_edges: bool,
+    /// A frame that a phase gate started carries no RAW: the RAW channels
+    /// latch at the end of the frame that follows it.
+    #[serde(default)]
+    pub gated_frame_without_raw: bool,
 }
 
 #[derive(Clone, Deserialize)]

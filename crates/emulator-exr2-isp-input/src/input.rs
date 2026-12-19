@@ -864,8 +864,8 @@ impl ImageInput {
     /// sensor delivered a valid frame; an invalid readout has no edge or DMA.
     /// One sensor frame edge. `carries_raw` is false for the end of a frame
     /// that cannot be read out as a RAW: the armed RAW channels wait for the
-    /// next edge.
-    fn frame(&mut self, cx: &Cx<'_>, carries_raw: bool) -> Result<bool, String> {
+    /// next edge. A latched RAW lands `raw_ticks` after the edge.
+    fn frame(&mut self, cx: &Cx<'_>, carries_raw: bool, raw_ticks: u64) -> Result<bool, String> {
         self.sensor_timing()?;
         let Some(sensor) = &mut self.wiring.sensor else {
             return Ok(true);
@@ -899,7 +899,7 @@ impl ImageInput {
         {
             *dma = Self::prepare_raw_channel(
                 cx.now(),
-                self.options.raw_dma_ticks,
+                raw_ticks,
                 r,
                 sensor,
                 0x354,
@@ -924,7 +924,7 @@ impl ImageInput {
         {
             *raw3_dma = Self::prepare_raw_channel(
                 cx.now(),
-                self.options.raw_dma_ticks,
+                raw_ticks,
                 r,
                 sensor,
                 0x370,
@@ -1088,7 +1088,14 @@ impl ImageInput {
                 || self.state.frame_raster.is_none_or(|start| start == raster);
             self.state.frame_start = Some((global_reset, raster));
             self.state.frame_raster = Some(raster);
-            let latched = self.frame(cx, carries_raw)?;
+            // Kit 65: the exposure frame's RAW was read out before the frame
+            // ended, completing 0.21-0.22 ms before its irq 41.
+            let raw_ticks = if self.raw_from_whole_raster_frames() && exposure_frame {
+                1
+            } else {
+                self.options.raw_dma_ticks
+            };
+            let latched = self.frame(cx, carries_raw, raw_ticks)?;
             // The frame that latches the receiver raster runs at that raster's
             // length (X-E2S card 64, 1/250 CL: the frame begun at 91.33 ms,
             // after the frame that changed raster, ended 82.8 ms later at

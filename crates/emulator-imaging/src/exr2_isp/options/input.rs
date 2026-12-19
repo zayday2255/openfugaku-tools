@@ -50,7 +50,8 @@ pub struct Clock {
     pub gate_start_edges: bool,
     /// A frame whose receiver raster changed after it began carries no RAW:
     /// armed RAW channels latch at the end of the next frame, the first to
-    /// run at that raster from its start.
+    /// run at that raster from its start. An exposure frame's RAW is read out
+    /// before its edge, so it lands with that edge.
     #[serde(default)]
     pub raw_from_whole_raster_frames: bool,
 }

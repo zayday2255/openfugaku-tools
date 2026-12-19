@@ -923,8 +923,9 @@ fn a_frame_whose_raster_changed_carries_no_raw() {
         raw
     };
     // The frame begun at tick 3 changed raster and ends at tick 13 with no
-    // RAW; the frame after it latches the RAW at tick 23, read out by 28.
-    assert_eq!(raw_irqs(true, false), [28]);
+    // RAW. The exposure frame after it carries the RAW, read out by its end
+    // at tick 23: the RAW interrupt comes with that edge.
+    assert_eq!(raw_irqs(true, false), [24]);
     // Without the option the changed frame carries the RAW.
     assert_eq!(raw_irqs(false, false), [18]);
     // A frame begun at the still's raster carries it.

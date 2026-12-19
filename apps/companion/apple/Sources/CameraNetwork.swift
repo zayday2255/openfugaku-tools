@@ -64,6 +64,12 @@ enum ShortcutFile {
     var title: String { kind == .unavailable ? "Can’t Open Shortcuts" : ShortcutFile.name }
   }
 
+  // One shortcut run: the handoff ID and the failure shown, if any.
+  struct Outcome: Equatable {
+    let run: UUID
+    var error: String?
+  }
+
   var prompt: Prompt?
   private let defaults: UserDefaults
   private let open: (URL) async -> Bool
@@ -72,8 +78,9 @@ enum ShortcutFile {
 
   private enum Phase: Int { case prepare = 1, add, launch, callback }
 
+  @discardableResult
   private func fail(_ pane: NetworkSettings, _ phase: Phase, _ description: String,
-                    domain: String? = nil, code: String? = nil) {
+                    domain: String? = nil, code: String? = nil) -> String {
     let reason = [domain, code].compactMap { $0 }.joined(separator: " · ")
     let message = [description, reason].filter { !$0.isEmpty }.joined(separator: "\n")
     var fields = ["stage": 1001, "phase": phase.rawValue, "value": pane.actionID,
@@ -82,6 +89,7 @@ enum ShortcutFile {
     record("Connect.failure", fields, message)
     prompt = Prompt(pane: pane, kind: phase == .callback ? .failed : .unavailable,
                     message: pane.buttonTitle + "\n" + message)
+    return message
   }
 
   private static func domainID(_ domain: String?) -> Int {
@@ -140,30 +148,37 @@ enum ShortcutFile {
     }
   }
 
-  func run(_ pane: NetworkSettings) async {
+  @discardableResult
+  func run(_ pane: NetworkSettings) async -> Outcome {
     // Persist the latest command before handoff, including across relaunches.
     let id = UUID()
     prompt = nil
     defaults.set(id.uuidString, forKey: Self.runKey)
     defaults.set(pane.rawValue, forKey: Self.commandKey)
+    var outcome = Outcome(run: id)
     if await !open(pane.runURL(id: id)), lastRun == id {
       clearRun()
-      fail(pane, .launch, "iOS couldn’t open Shortcuts.")
+      outcome.error = fail(pane, .launch, "iOS couldn’t open Shortcuts.")
     }
+    return outcome
   }
 
-  func handleError(_ url: URL) {
+  // Returns the failed run when the callback belongs to the latest one.
+  @discardableResult
+  func handleError(_ url: URL) -> Outcome? {
     guard url.scheme == "fujimod", url.host == "shortcut-error", url.pathComponents.count == 2,
           let id = UUID(uuidString: url.lastPathComponent), id == lastRun,
           let command = defaults.string(forKey: Self.commandKey),
-          let pane = NetworkSettings(rawValue: command) else { return }
+          let pane = NetworkSettings(rawValue: command) else { return nil }
     clearRun()
     let items = URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems ?? []
     func parameter(_ name: String) -> String? {
       items.first { $0.name == name && !($0.value ?? "").isEmpty }?.value
     }
-    fail(pane, .callback, parameter("errorMessage") ?? "Shortcuts returned an error without a message.",
-         domain: parameter("errorDomain"), code: parameter("errorCode"))
+    let message = fail(pane, .callback,
+      parameter("errorMessage") ?? "Shortcuts returned an error without a message.",
+      domain: parameter("errorDomain"), code: parameter("errorCode"))
+    return Outcome(run: id, error: message)
   }
 }
 

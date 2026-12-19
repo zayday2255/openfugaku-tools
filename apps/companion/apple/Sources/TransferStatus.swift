@@ -79,6 +79,7 @@ extension DeliveryActivity.ContentState {
 
   func enable(routeChanged: @escaping (Bool) -> Void) {
     guard monitor == nil else { return }
+    PhoneStateMonitor.shared.start()
     for old in Activity<DeliveryActivity>.activities {
       Task { await old.end(nil, dismissalPolicy: .immediate) }
     }
@@ -136,7 +137,8 @@ extension DeliveryActivity.ContentState {
       guard let camera = profile.playbackActive ? profile.playback : profile.sync else { continue }
       projections[profile.id] = ContactExpectation(camera: profile.id, endpoint: camera.id,
         name: profile.name, expectAtMs: camera.activity.expectAtMs,
-        alertAtMs: camera.activity.alertAtMs, lastContactMs: camera.activity.lastContactMs)
+        alertAtMs: camera.activity.alertAtMs, lastContactMs: camera.activity.lastContactMs,
+        benchmark: camera.activity.benchmarkDeadline)
     }
     ContactAlerts.shared.render(projections, pairedEndpoints: paired, authenticatedContacts: authenticated)
   }
@@ -189,6 +191,7 @@ extension DeliveryActivity.ContentState {
   }
 
   func stop() {
+    PhoneStateMonitor.shared.stop()
     ContactAlerts.shared.stop()
     monitor?.cancel()
     monitor = nil

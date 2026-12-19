@@ -29,10 +29,32 @@ import UserNotifications
   }
 }
 
+// A tap on a Hotspot Recovery notification. Times are Unix milliseconds.
+struct BenchmarkIntervention: Equatable {
+  let camera: String
+  let expectAtMs: Int64
+  let alertAtMs: Int64
+  let notifiedMs: Int64
+  let tapMs: Int64
+  // The tapped notification still matches the camera's current expectation.
+  let current: Bool
+
+  enum Phase: Int { case launch = 1, returned, failed }
+
+  func fields(_ phase: Phase, failed: Bool, at time: Int64) -> [String: Int] {
+    ["expectAtMs": Int(expectAtMs), "alertAtMs": Int(alertAtMs), "notifiedMs": Int(notifiedMs),
+     "tapMs": Int(tapMs), "current": current ? 1 : 0, "phase": phase.rawValue,
+     "result": failed ? 1 : 0, "sinceTapMs": Int(time - tapMs)]
+  }
+}
+
 @MainActor final class ContactAlerts: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
   static let shared = ContactAlerts(center: LocalContactAlertCenter(), defaults: .standard)
   @Published private(set) var expectations: [String: ContactExpectation] = [:]
   @Published private(set) var cameraRequested = false
+  @Published private(set) var recoveryRequested: BenchmarkIntervention?
+  private var intervention: (run: UUID, value: BenchmarkIntervention)?
+  private let record: (String, [String: Int], String?) -> Void
   @Published private var dismissed: [String: String] = [:]
   private let center: ContactAlertCenter
   private let now: () -> Date
@@ -48,9 +70,11 @@ import UserNotifications
   private var persisted: ContactRecoverySnapshot
 
   init(center: ContactAlertCenter, now: @escaping () -> Date = Date.init,
-       defaults: UserDefaults? = nil) {
+       defaults: UserDefaults? = nil,
+       record: @escaping (String, [String: Int], String?) -> Void = { Diagnostics.shared.record($0, $1, message: $2) }) {
     self.center = center
     self.now = now
+    self.record = record
     self.defaults = defaults
     let data = defaults?.data(forKey: Self.recoveryKey)
     let snapshot = data.flatMap { try? JSONDecoder().decode(ContactRecoverySnapshot.self, from: $0) }
@@ -68,6 +92,30 @@ import UserNotifications
   // route to Camera after Root subscribes to cameraRequested.
   func install() { UNUserNotificationCenter.current().delegate = self }
   func consumedCameraRequest() { cameraRequested = false }
+  func consumedRecoveryRequest() { recoveryRequested = nil }
+
+  private var nowMs: Int64 { Int64((now().timeIntervalSince1970 * 1000).rounded()) }
+
+  // Run the shortcut's recovery action for a tapped benchmark notification.
+  func recover(_ value: BenchmarkIntervention, shortcuts: SettingsShortcuts) async {
+    let outcome = await shortcuts.run(.recovery)
+    record("benchmark.Intervention", value.fields(.launch, failed: outcome.error != nil, at: nowMs),
+           outcome.error)
+    intervention = outcome.error == nil ? (outcome.run, value) : nil
+  }
+
+  // The recovery shortcut returns through the Camera URL when it finishes.
+  func shortcutReturned() {
+    guard let (_, value) = intervention else { return }
+    intervention = nil
+    record("benchmark.Intervention", value.fields(.returned, failed: false, at: nowMs), nil)
+  }
+
+  func shortcutFailed(_ outcome: SettingsShortcuts.Outcome) {
+    guard let (run, value) = intervention, run == outcome.run else { return }
+    intervention = nil
+    record("benchmark.Intervention", value.fields(.failed, failed: true, at: nowMs), outcome.error)
+  }
 
   // Call only after the pairing book has loaded. An empty startup projection is
   // not a clear; a newer authenticated contact, stop, dismissal or unpair is.
@@ -174,9 +222,12 @@ import UserNotifications
         // The in-app prompt still reflects the current core expectation.
         guard expectation.alertDate > now() else { continue }
         let notice = UNMutableNotificationContent()
-        notice.title = expectation.name + " · Contact Overdue"
-        notice.body = "Open Fujimod to check the camera connection."
-        notice.userInfo = ["camera": id, "contact": expectation.token]
+        notice.title = expectation.title
+        notice.body = expectation.benchmark ? "Open Personal Hotspot and return to Fujimod."
+          : "Open Fujimod to check the camera connection."
+        notice.userInfo = ["camera": id, "contact": expectation.token,
+                           "benchmark": expectation.benchmark, "expectAtMs": expectation.expectAtMs,
+                           "alertAtMs": expectation.alertAtMs]
         let trigger = UNTimeIntervalNotificationTrigger(
           timeInterval: max(1, expectation.alertDate.timeIntervalSince(now())), repeats: false)
         do {
@@ -185,6 +236,9 @@ import UserNotifications
           installed[id] = expectation
         } catch {
           // Retry on the next projection or foreground; never change permission.
+          let failure = error as NSError
+          record("contactAlert.failure", ["code": failure.code, "benchmark": expectation.benchmark ? 1 : 0],
+                 "\(expectation.title) · \(failure.localizedDescription) (\(failure.domain) · \(failure.code))")
         }
       }
     }
@@ -222,8 +276,19 @@ import UserNotifications
          expectation.matches(response.notification.request.content.userInfo) {
         dismiss(expectation)
       } else if response.actionIdentifier == UNNotificationDefaultActionIdentifier {
-        // Even a stale tap only opens Camera. It never runs a settings shortcut.
-        cameraRequested = true
+        let notification = response.notification
+        let info = notification.request.content.userInfo
+        if notification.request.identifier.hasPrefix(ContactExpectation.prefix),
+           info["benchmark"] as? Bool == true, let camera = info["camera"] as? String,
+           let expectAtMs = info["expectAtMs"] as? Int64, let alertAtMs = info["alertAtMs"] as? Int64 {
+          // The benchmark asked for this recovery when it scheduled the notification.
+          recoveryRequested = BenchmarkIntervention(camera: camera, expectAtMs: expectAtMs,
+            alertAtMs: alertAtMs, notifiedMs: Int64((notification.date.timeIntervalSince1970 * 1000).rounded()),
+            tapMs: nowMs, current: isCurrent(notification.request))
+        } else {
+          // An ordinary contact tap only opens Camera. It never runs a settings shortcut.
+          cameraRequested = true
+        }
       }
       completionHandler()
     }
@@ -236,7 +301,7 @@ struct MissedContactPrompt: View {
 
   var body: some View {
     VStack(alignment: .leading, spacing: 6) {
-      Label(expectation.name + " · Contact Overdue", systemImage: "exclamationmark.triangle.fill")
+      Label(expectation.title, systemImage: "exclamationmark.triangle.fill")
         .font(.headline).foregroundStyle(.orange)
       Text("The camera may be off, Fujimod may have paused in the background, or Personal Hotspot may be unavailable.")
         .font(.subheadline).foregroundStyle(.secondary)

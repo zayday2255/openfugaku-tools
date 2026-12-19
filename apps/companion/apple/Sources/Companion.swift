@@ -42,6 +42,11 @@ struct Root: View {
           session.send(.navigate(.camera))
           ContactAlerts.shared.consumedCameraRequest()
         }
+        .onReceive(ContactAlerts.shared.$recoveryRequested.receive(on: DispatchQueue.main)) { requested in
+          guard let requested else { return }
+          ContactAlerts.shared.consumedRecoveryRequest()
+          Task { await ContactAlerts.shared.recover(requested, shortcuts: shortcuts) }
+        }
       #endif
       .cameraRegistration(session)
       .modifier(ImportConfirmation())
@@ -86,11 +91,17 @@ struct Root: View {
       .onOpenURL { url in
         switch url {
         case DeliveryActivity.cameraURL:
+          #if os(iOS)
+            ContactAlerts.shared.shortcutReturned()
+          #endif
           session.send(.navigate(.camera))
         case DeliveryActivity.hotspotURL:
           Task { await shortcuts.request(.hotspot) }
         default:
-          shortcuts.handleError(url)
+          let failure = shortcuts.handleError(url)
+          #if os(iOS)
+            if let failure { ContactAlerts.shared.shortcutFailed(failure) }
+          #endif
         }
       }
   }

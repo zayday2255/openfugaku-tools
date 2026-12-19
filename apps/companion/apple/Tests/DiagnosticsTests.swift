@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 @testable import FujiMod
@@ -44,5 +45,25 @@ import XCTest
       try await Task.sleep(for: .milliseconds(25))
     }
     XCTFail("Idle probe was not added to the local connection log")
+  }
+
+  func testPhoneStateRecordsOnlyChanges() throws {
+    // The simulator reads real interfaces; a read failure would throw.
+    let interfaces = try PhoneState.interfaces()
+    XCTAssertGreaterThanOrEqual(interfaces.bridges, 0)
+    var records = [(String, [String: Int], String?)]()
+    let monitor = PhoneStateMonitor(record: { records.append(($0, $1, $2)) })
+    monitor.start()
+    defer { monitor.stop() }
+    XCTAssertEqual(records.count, 1)
+    XCTAssertEqual(records[0].0, "phone.State")
+    XCTAssertEqual(Set(records[0].1.keys),
+      ["hosting", "bridges", "protectedData", "batteryPermille", "batteryState", "lowPower", "appState"])
+    XCTAssertNil(records[0].2)
+    NotificationCenter.default.post(name: UIDevice.batteryLevelDidChangeNotification, object: nil)
+    XCTAssertEqual(records.count, 1)
+    NotificationCenter.default.post(name: UIApplication.protectedDataWillBecomeUnavailableNotification, object: nil)
+    XCTAssertEqual(records.count, 2)
+    XCTAssertEqual(records[1].1["protectedData"], 0)
   }
 }

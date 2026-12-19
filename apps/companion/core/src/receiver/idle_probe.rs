@@ -24,7 +24,9 @@ const QUEUE: usize = 32;
 type Fields = BTreeMap<String, i64>;
 // Contact delivery must survive a full diagnostics queue. Keep only the latest
 // verified observation; the monitor checks its owning session before applying it.
-type PendingContact = Arc<Mutex<Option<(i64, Option<u32>)>>>;
+type PendingContact = Arc<Mutex<Option<(i64, Option<u32>, bool)>>>;
+// The worker's terminal error, shown in connection history with its message.
+type Failure = Arc<Mutex<Option<String>>>;
 
 #[derive(Clone, Copy)]
 pub(super) struct Receipt {
@@ -40,33 +42,146 @@ impl Receipt {
     }
 }
 
+/// Disconnected-idle attempt record words, in wire order.
+const ATTEMPT_WORDS: [&str; 32] = [
+    "magic",
+    "version",
+    "run",
+    "trial",
+    "kind",
+    "requestedOffSeconds",
+    "verdict",
+    "failedStage",
+    "failureCode",
+    "wifiStatus",
+    "linkState",
+    "offMs",
+    "stationStartedMs",
+    "hotspotSeenMs",
+    "leaseMs",
+    "tcpMs",
+    "authenticatedMs",
+    "scans",
+    "hotspotScans",
+    "bestRssi",
+    "channel",
+    "leaseAddress",
+    "gateway",
+    "roundTripMs",
+    "adcStart",
+    "adcEnd",
+    "batteryLevel",
+    "batterySamples",
+    "workerDispatches",
+    "cameraTime",
+    "sinceFailureMs",
+    "flags",
+];
+const ATTEMPT_MAGIC: u32 = 0x4253_4d46;
+const ATTEMPT_VERSION: u32 = 1;
+// Words the camera writes as signed int32.
+const SIGNED_WORDS: [usize; 2] = [9, 19];
+
+/// One 128-byte attempt record, validated before it reaches diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Attempt([u32; 32]);
+impl Attempt {
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        let bytes: &[u8; 128] = bytes.try_into().map_err(|_| {
+            format!(
+                "Invalid benchmark record length {} (expected 128)",
+                bytes.len()
+            )
+        })?;
+        let words: [u32; 32] = std::array::from_fn(|i| {
+            u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
+        });
+        if words[0] != ATTEMPT_MAGIC {
+            return Err(format!(
+                "Invalid benchmark record magic {:#010x} (expected {ATTEMPT_MAGIC:#010x})",
+                words[0]
+            )
+            .into());
+        }
+        if words[1] != ATTEMPT_VERSION {
+            return Err(format!(
+                "Unsupported benchmark record version {} (expected {ATTEMPT_VERSION})",
+                words[1]
+            )
+            .into());
+        }
+        Ok(Self(words))
+    }
+
+    fn fields(&self, fields: &mut Fields) {
+        for (index, (name, word)) in ATTEMPT_WORDS.iter().zip(self.0).enumerate() {
+            let value = if SIGNED_WORDS.contains(&index) {
+                i64::from(word as i32)
+            } else {
+                i64::from(word)
+            };
+            fields.insert((*name).into(), value);
+        }
+    }
+
+    /// One connection-history line from the decoded diagnostics fields.
+    fn history(fields: &Fields) -> String {
+        let kind = match fields["kind"] {
+            1 => "baseline".into(),
+            2 => "reconnect".into(),
+            3 => "recovery".into(),
+            4 => "connected probe".into(),
+            other => format!("kind {other}"),
+        };
+        let stage = match fields["failedStage"] {
+            1 => "station start".into(),
+            2 => "scan".into(),
+            3 => "join".into(),
+            4 => "lease".into(),
+            5 => "TCP".into(),
+            6 => "hello".into(),
+            7 => "authentication".into(),
+            8 => "other".into(),
+            other => format!("stage {other}"),
+        };
+        let verdict = match fields["verdict"] {
+            0 => "pass".into(),
+            1 => format!(
+                "failed at {stage} · code {} · Wi-Fi {} · link {}",
+                fields["failureCode"], fields["wifiStatus"], fields["linkState"]
+            ),
+            2 => "canceled".into(),
+            other => format!("verdict {other}"),
+        };
+        format!(
+            "Run {} · trial {} · {kind} · {} s · {verdict}",
+            fields["run"], fields["trial"], fields["requestedOffSeconds"]
+        )
+    }
+}
+
 // Decoded only after the exact record bytes pass authentication.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(super) struct Contact {
     pub seconds: Option<u32>,
-    report: Option<[u32; 16]>,
+    /// `seconds` is a disconnected-idle benchmark deadline.
+    pub benchmark: bool,
+    attempt: Option<Attempt>,
 }
 impl Contact {
     pub fn decode(frame: &live_protocol::Frame) -> Result<Self> {
-        if frame.expect_contact_seconds.is_some_and(|s| s > 3600) {
-            return Err("Invalid contact expectation".into());
+        if let Some(seconds) = frame.expect_contact_seconds.filter(|&s| s > 3600) {
+            return Err(format!("Invalid contact expectation {seconds} s (maximum 3600)").into());
         }
-        let report = frame
-            .idle_report
-            .as_ref()
-            .map(|bytes| {
-                let bytes: &[u8; 64] = bytes
-                    .as_ref()
-                    .try_into()
-                    .map_err(|_| "Invalid idle report length")?;
-                Ok::<_, Box<dyn std::error::Error>>(std::array::from_fn(|i| {
-                    u32::from_le_bytes(bytes[i * 4..i * 4 + 4].try_into().unwrap())
-                }))
-            })
+        let attempt = frame
+            .benchmark_record
+            .as_deref()
+            .map(Attempt::decode)
             .transpose()?;
         Ok(Self {
             seconds: frame.expect_contact_seconds,
-            report,
+            benchmark: frame.benchmark_expectation == Some(true),
+            attempt,
         })
     }
 
@@ -75,31 +190,7 @@ impl Contact {
             "expectContactSeconds".into(),
             i64::from(self.seconds.unwrap_or(0)),
         );
-        if let Some(report) = self.report {
-            for (name, value) in [
-                "run",
-                "seconds",
-                "phase",
-                "error",
-                "elapsed_ms",
-                "waits",
-                "probes",
-                "replies",
-                "last_rtt_ms",
-                "link",
-                "worker_wakes",
-                "adc_start",
-                "adc_end",
-                "sample_count",
-                "wait_ms",
-                "heartbeat",
-            ]
-            .into_iter()
-            .zip(report)
-            {
-                fields.insert(format!("report_{name}"), value.into());
-            }
-        }
+        fields.insert("benchmarkExpectation".into(), self.benchmark.into());
     }
 }
 
@@ -116,6 +207,7 @@ pub(super) struct Worker {
     camera: String,
     connection: u32,
     contact: PendingContact,
+    failure: Failure,
     samples: mpsc::Receiver<(&'static str, Fields)>,
 }
 
@@ -136,19 +228,27 @@ impl Worker {
         let (tx, samples) = mpsc::sync_channel(QUEUE);
         let contact = Arc::new(Mutex::new(None));
         let pending = contact.clone();
+        let failure = Failure::default();
+        let terminal = failure.clone();
         let thread = thread::Builder::new()
             .name("idle-probe".into())
             .spawn(move || {
-                let _ = run(&owner, session, start, first, LIMIT, |event, mut fields| {
+                let result = run(&owner, session, start, first, LIMIT, |event, mut fields| {
                     if event == "idle.Probe" {
                         *pending.lock().unwrap() = Some((
                             fields["receivedMs"],
                             Some(fields["expectContactSeconds"] as u32),
+                            fields["benchmarkExpectation"] != 0,
                         ));
                     }
                     fields.insert("connection".into(), connection.into());
                     let _ = tx.try_send((event, fields));
                 });
+                if let Err(error) = result
+                    && !owner.stopped.load(Ordering::Acquire)
+                {
+                    *terminal.lock().unwrap() = Some(error.to_string());
+                }
             })?;
         Ok(Self {
             endpoint,
@@ -157,6 +257,7 @@ impl Worker {
             camera,
             connection,
             contact,
+            failure,
         })
     }
 
@@ -168,27 +269,20 @@ impl Worker {
             return;
         };
         let mut changed = false;
-        if let Some((time_ms, seconds)) = self.contact.lock().unwrap().take() {
-            monitor.probe_contact(self.connection, time_ms, seconds);
+        if let Some((time_ms, seconds, benchmark)) = self.contact.lock().unwrap().take() {
+            monitor.probe_contact(self.connection, time_ms, seconds, benchmark);
             changed = true;
         }
         for (event, fields) in self.samples.try_iter().take(QUEUE) {
-            if event == "idle.Probe" && fields.contains_key("report_run") {
-                monitor.history(
-                    "Idle report",
-                    format!(
-                        "Run {} · {} s · phase {} · error {} · {}/{} replies · RTT {} ms",
-                        fields["report_run"],
-                        fields["report_seconds"],
-                        fields["report_phase"],
-                        fields["report_error"],
-                        fields["report_replies"],
-                        fields["report_probes"],
-                        fields["report_last_rtt_ms"],
-                    ),
-                );
+            if event == "benchmark.Attempt" {
+                monitor.history("Benchmark attempt", Attempt::history(&fields));
             }
             monitor.record(event, fields);
+            changed = true;
+        }
+        // After the queued samples, so the failure follows the last probe.
+        if let Some(message) = self.failure.lock().unwrap().take() {
+            monitor.failure("Idle probe", &message);
             changed = true;
         }
         drop(monitors);
@@ -342,6 +436,14 @@ fn run(
             contact.fields(&mut fields);
             network(stream.local, &mut fields);
             (stream.report)("idle.Probe", fields);
+            if let Some(attempt) = contact.attempt {
+                let mut fields = Fields::from([
+                    ("record".into(), record.into()),
+                    ("receivedMs".into(), received.time_ms),
+                ]);
+                attempt.fields(&mut fields);
+                (stream.report)("benchmark.Attempt", fields);
+            }
             sent?;
             record = reply + 1;
             // EOF between records is normal. EOF within one is truncation.
@@ -357,7 +459,7 @@ fn run(
                 detail = Detail::WrongFrame;
                 return Err("Expected an idle probe".into());
             }
-            contact = Contact::decode(&frame)?;
+            contact = Contact::decode(&frame).inspect_err(|_| detail = Detail::InvalidMetadata)?;
             received = Receipt::now();
         }
     })();
@@ -488,27 +590,150 @@ mod tests {
         }
     }
 
-    fn contact_frame(seconds: Option<u32>, report: Option<Vec<u8>>) -> live_protocol::Frame {
+    fn contact_frame(seconds: Option<u32>, record: Option<Vec<u8>>) -> live_protocol::Frame {
         live_protocol::Frame {
             body: PROBE,
             expect_contact_seconds: seconds,
-            idle_report: report.map(Into::into),
+            benchmark_record: record.map(Into::into),
+            benchmark_expectation: None,
+        }
+    }
+
+    // Word i holds i, except the header and the two signed words.
+    fn attempt_words() -> [u32; 32] {
+        let mut words = std::array::from_fn(|i| i as u32);
+        words[0] = ATTEMPT_MAGIC;
+        words[1] = ATTEMPT_VERSION;
+        words[9] = -7i32 as u32;
+        words[19] = -61i32 as u32;
+        words
+    }
+
+    fn attempt_bytes(words: [u32; 32]) -> Vec<u8> {
+        words.into_iter().flat_map(u32::to_le_bytes).collect()
+    }
+
+    fn attempt_record() -> Vec<u8> {
+        attempt_bytes(attempt_words())
+    }
+
+    #[test]
+    fn attempt_record_decodes_every_word() {
+        let attempt = Attempt::decode(&attempt_record()).unwrap();
+        let mut fields = Fields::new();
+        attempt.fields(&mut fields);
+        assert_eq!(fields.len(), 32);
+        assert_eq!(fields["magic"], 0x4253_4d46);
+        assert_eq!(fields["version"], 1);
+        assert_eq!(fields["run"], 2);
+        assert_eq!(fields["wifiStatus"], -7);
+        assert_eq!(fields["bestRssi"], -61);
+        assert_eq!(fields["leaseAddress"], 21);
+        assert_eq!(fields["flags"], 31);
+        assert_eq!(
+            Attempt::history(&fields),
+            "Run 2 · trial 3 · connected probe · 5 s · verdict 6"
+        );
+        let mut words = attempt_words();
+        words[16] = u32::MAX; // authentication not reached
+        let mut fields = Fields::new();
+        Attempt::decode(&attempt_bytes(words))
+            .unwrap()
+            .fields(&mut fields);
+        assert_eq!(fields["authenticatedMs"], i64::from(u32::MAX));
+    }
+
+    #[test]
+    fn attempt_history_names_failed_stage() {
+        let mut words = attempt_words();
+        words[4] = 2;
+        words[5] = 300;
+        words[6] = 1;
+        words[7] = 5;
+        words[8] = 12;
+        words[10] = 0;
+        let mut fields = Fields::new();
+        Attempt::decode(&attempt_bytes(words))
+            .unwrap()
+            .fields(&mut fields);
+        assert_eq!(
+            Attempt::history(&fields),
+            "Run 2 · trial 3 · reconnect · 300 s · failed at TCP · code 12 · Wi-Fi -7 · link 0"
+        );
+    }
+
+    #[test]
+    fn attempt_record_rejects_length_magic_and_version() {
+        let error = |bytes: &[u8]| Attempt::decode(bytes).unwrap_err().to_string();
+        let record = attempt_record();
+        assert_eq!(
+            error(&record[..127]),
+            "Invalid benchmark record length 127 (expected 128)"
+        );
+        assert_eq!(
+            error(&[record.as_slice(), &[0]].concat()),
+            "Invalid benchmark record length 129 (expected 128)"
+        );
+        assert_eq!(
+            error(&[]),
+            "Invalid benchmark record length 0 (expected 128)"
+        );
+        let mut words = attempt_words();
+        words[0] = 0x4253_4d47;
+        assert_eq!(
+            error(&attempt_bytes(words)),
+            "Invalid benchmark record magic 0x42534d47 (expected 0x42534d46)"
+        );
+        let mut words = attempt_words();
+        words[1] = 2;
+        assert_eq!(
+            error(&attempt_bytes(words)),
+            "Unsupported benchmark record version 2 (expected 1)"
+        );
+        // The earlier 64-byte idle report has no magic word.
+        assert!(error(&[0; 64]).contains("length 64"));
+    }
+
+    #[test]
+    fn benchmark_expectation_marks_the_deadline() {
+        for (flag, seconds, benchmark) in [
+            (None, Some(90), false),
+            (Some(false), Some(90), false),
+            (Some(true), Some(90), true),
+            (Some(true), None, true),
+        ] {
+            let frame = live_protocol::Frame {
+                benchmark_expectation: flag,
+                ..contact_frame(seconds, None)
+            };
+            let contact = Contact::decode(&frame).unwrap();
+            assert_eq!((contact.seconds, contact.benchmark), (seconds, benchmark));
+            let mut fields = Fields::new();
+            contact.fields(&mut fields);
+            assert_eq!(fields["benchmarkExpectation"], i64::from(benchmark));
         }
     }
 
     #[test]
     fn first_contact_metadata_requires_authentication_and_valid_bounds() {
         let session = Session::new(&KEY, &[1; 64]);
-        for (seconds, length, valid) in [
+        let mut wrong_magic = attempt_record();
+        wrong_magic[0] ^= 1;
+        let mut wrong_version = attempt_record();
+        wrong_version[4] = 2;
+        for (seconds, record, valid) in [
             (None, None, true),
-            (Some(0), Some(64), true),
-            (Some(1), Some(64), true),
+            (Some(0), Some(attempt_record()), true),
+            (Some(1), Some(attempt_record()), true),
             (Some(3600), None, true),
             (Some(3601), None, false),
-            (Some(10), Some(63), false),
-            (Some(10), Some(65), false),
+            (Some(10), Some(attempt_record()[..127].to_vec()), false),
+            (Some(10), Some([attempt_record(), vec![0]].concat()), false),
+            (Some(10), Some(vec![0; 64]), false),
+            (Some(10), Some(wrong_magic.clone()), false),
+            (Some(10), Some(wrong_version.clone()), false),
         ] {
-            let frame = contact_frame(seconds, length.map(|n| vec![0; n]));
+            let frame = contact_frame(seconds, record);
             let mut data = vec![];
             session.send_contact(&mut data, 1, frame).unwrap();
             assert_eq!(
@@ -521,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn subsequent_contact_metadata_and_report_keep_boolean_reply() {
+    fn subsequent_contact_metadata_and_record_keep_boolean_reply() {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let mut camera = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let endpoint = Endpoint {
@@ -529,9 +754,15 @@ mod tests {
             stopped: AtomicBool::new(false),
         };
         let session = Session::new(&KEY, &[1; 64]);
-        let report = (0u32..16).flat_map(u32::to_le_bytes).collect();
         session
-            .send_contact(&mut camera, 3, contact_frame(Some(3600), Some(report)))
+            .send_contact(
+                &mut camera,
+                3,
+                live_protocol::Frame {
+                    benchmark_expectation: Some(true),
+                    ..contact_frame(Some(3600), Some(attempt_record()))
+                },
+            )
             .unwrap();
         session
             .send_contact(&mut camera, 5, contact_frame(None, None))
@@ -539,25 +770,27 @@ mod tests {
         session
             .send_contact(&mut camera, 7, contact_frame(Some(0), None))
             .unwrap();
-        // Invalid report must never become a contact or receive a reply.
+        // An invalid record must never become a contact or receive a reply.
         session
-            .send_contact(&mut camera, 9, contact_frame(Some(1), Some(vec![0; 63])))
+            .send_contact(&mut camera, 9, contact_frame(Some(1), Some(vec![0; 64])))
             .unwrap();
         camera.shutdown(Shutdown::Write).unwrap();
         let mut log = vec![];
-        assert!(
-            run(
-                &endpoint,
-                Session::new(&KEY, &[1; 64]),
-                Receipt::now(),
-                Contact {
-                    seconds: Some(10),
-                    report: None
-                },
-                Duration::from_secs(1),
-                |event, fields| log.push((event, fields))
-            )
-            .is_err()
+        let error = run(
+            &endpoint,
+            Session::new(&KEY, &[1; 64]),
+            Receipt::now(),
+            Contact {
+                seconds: Some(10),
+                ..Default::default()
+            },
+            Duration::from_secs(1),
+            |event, fields| log.push((event, fields)),
+        )
+        .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Invalid benchmark record length 64 (expected 128)"
         );
         drop(endpoint);
         for record in [2, 4, 6, 8] {
@@ -577,10 +810,27 @@ mod tests {
                 .collect::<Vec<_>>(),
             [10, 3600, 0, 0]
         );
-        assert_eq!(probes[1]["report_run"], 0);
-        assert_eq!(probes[1]["report_last_rtt_ms"], 8);
-        assert_eq!(probes[1]["report_heartbeat"], 15);
+        assert_eq!(
+            probes
+                .iter()
+                .map(|f| f["benchmarkExpectation"])
+                .collect::<Vec<_>>(),
+            [0, 1, 0, 0]
+        );
         assert!(probes.iter().all(|f| f["receivedMs"] > 0));
+        let attempts: Vec<_> = log
+            .iter()
+            .filter(|(e, _)| *e == "benchmark.Attempt")
+            .map(|(_, f)| f)
+            .collect();
+        assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["record"], 3);
+        assert_eq!(attempts[0]["receivedMs"], probes[1]["receivedMs"]);
+        assert_eq!(attempts[0]["trial"], 3);
+        assert_eq!(attempts[0]["bestRssi"], -61);
+        let (event, end) = log.last().unwrap();
+        assert_eq!(*event, "idle.End");
+        assert_eq!(end["detail"], Detail::InvalidMetadata as i64);
     }
 
     fn reply(camera: &mut TcpStream, session: &Session, record: u32) {
@@ -804,10 +1054,10 @@ mod tests {
             .send_contact(
                 &mut first,
                 3,
-                contact_frame(
-                    Some(30),
-                    Some((0u32..16).flat_map(u32::to_le_bytes).collect()),
-                ),
+                live_protocol::Frame {
+                    benchmark_expectation: Some(true),
+                    ..contact_frame(Some(30), Some(attempt_record()))
+                },
             )
             .unwrap();
         reply(&mut first, &session, 4);
@@ -837,14 +1087,18 @@ mod tests {
                 .view
                 .history
                 .iter()
-                .any(|entry| entry.title == "Idle report" && entry.detail.contains("7/6 replies"))
+                .any(|entry| entry.title == "Benchmark attempt"
+                    && entry.detail == "Run 2 · trial 3 · connected probe · 5 s · verdict 6")
         );
         assert!(
             monitor
                 .signals
                 .iter()
-                .any(|d| d.event == "idle.Probe" && d.fields.get("report_heartbeat") == Some(&15))
+                .any(|d| d.event == "benchmark.Attempt"
+                    && d.fields["record"] == 3
+                    && d.fields["flags"] == 31)
         );
+        assert!(!monitor.view.benchmark_deadline);
         assert!(!folder.exists());
     }
 }

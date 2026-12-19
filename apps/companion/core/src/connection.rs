@@ -1354,7 +1354,7 @@ mod tests {
         {
             let mut monitor = service.monitor();
             monitor.activate("sync");
-            monitor.begin_probe(1, 1000, Some(10));
+            monitor.begin_probe(1, 1000, Some(10), false);
             monitor.report = true;
         }
         c.update(Connect::Refresh, &service);
@@ -1364,7 +1364,7 @@ mod tests {
         {
             let mut monitor = service.monitor();
             monitor.activate("other");
-            monitor.begin_probe(2, 2000, Some(20));
+            monitor.begin_probe(2, 2000, Some(20), false);
         }
         c.update(Connect::Refresh, &service);
         let v = c.view(&service, None);

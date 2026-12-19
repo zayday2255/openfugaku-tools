@@ -32,6 +32,8 @@ pub struct DeliveryScreen {
     pub last_contact_ms: Option<u64>,
     pub expect_at_ms: Option<i64>,
     pub alert_at_ms: Option<i64>,
+    /// `expect_at_ms` is a disconnected-idle benchmark deadline.
+    pub benchmark_deadline: bool,
     pub peer: Option<String>,
     pub address: String,
     pub issue: Option<String>,
@@ -197,25 +199,38 @@ impl Monitor {
 
     pub fn contacted(&mut self) {
         self.contact_session = None;
-        self.contact_at(timestamp() as i64, None);
+        self.contact_at(timestamp() as i64, None, false);
     }
 
-    fn contact_at(&mut self, time_ms: i64, seconds: Option<u32>) {
+    fn contact_at(&mut self, time_ms: i64, seconds: Option<u32>, benchmark: bool) {
         self.view.last_contact_ms = u64::try_from(time_ms).ok();
         self.view.expect_at_ms = seconds
             .filter(|s| (1..=3600).contains(s))
             .map(|s| time_ms.saturating_add(i64::from(s) * 1000));
         self.view.alert_at_ms = self.view.expect_at_ms.map(|ms| ms.saturating_add(60_000));
+        self.view.benchmark_deadline = benchmark && self.view.expect_at_ms.is_some();
     }
 
-    pub fn begin_probe(&mut self, session: u32, time_ms: i64, seconds: Option<u32>) {
+    pub fn begin_probe(
+        &mut self,
+        session: u32,
+        time_ms: i64,
+        seconds: Option<u32>,
+        benchmark: bool,
+    ) {
         self.contact_session = Some(session);
-        self.contact_at(time_ms, seconds);
+        self.contact_at(time_ms, seconds, benchmark);
     }
 
-    pub fn probe_contact(&mut self, session: u32, time_ms: i64, seconds: Option<u32>) {
+    pub fn probe_contact(
+        &mut self,
+        session: u32,
+        time_ms: i64,
+        seconds: Option<u32>,
+        benchmark: bool,
+    ) {
         if self.contact_session == Some(session) {
-            self.contact_at(time_ms, seconds);
+            self.contact_at(time_ms, seconds, benchmark);
         }
     }
 
@@ -405,32 +420,32 @@ mod tests {
     fn expectations_are_per_camera_and_old_sessions_cannot_restore_them() {
         let mut monitors = Monitors::default();
         monitors.activate("a");
-        monitors.begin_probe(1, 10_000, Some(3600));
+        monitors.begin_probe(1, 10_000, Some(3600), false);
         assert_eq!(monitors.view.expect_at_ms, Some(3_610_000));
         assert_eq!(monitors.view.alert_at_ms, Some(3_670_000));
         monitors.activate("b");
-        monitors.begin_probe(2, 20_000, Some(1));
+        monitors.begin_probe(2, 20_000, Some(1), false);
         monitors
             .for_camera_mut("a")
             .unwrap()
-            .probe_contact(1, 30_000, Some(2));
+            .probe_contact(1, 30_000, Some(2), false);
         assert_eq!(monitors.view.expect_at_ms, Some(21_000));
         monitors.activate("a");
         assert_eq!(monitors.view.last_contact_ms, Some(30_000));
         assert_eq!(monitors.view.expect_at_ms, Some(32_000));
         monitors.stop();
         assert_eq!(monitors.view.alert_at_ms, Some(92_000));
-        monitors.begin_probe(3, 40_000, None);
-        monitors.probe_contact(1, 50_000, Some(20));
+        monitors.begin_probe(3, 40_000, None, false);
+        monitors.probe_contact(1, 50_000, Some(20), false);
         assert_eq!(monitors.view.last_contact_ms, Some(40_000));
         assert_eq!(monitors.view.expect_at_ms, None);
-        monitors.probe_contact(3, 60_000, Some(20));
-        monitors.probe_contact(3, 61_000, Some(0));
+        monitors.probe_contact(3, 60_000, Some(20), false);
+        monitors.probe_contact(3, 61_000, Some(0), false);
         assert_eq!(monitors.view.expect_at_ms, None);
-        monitors.probe_contact(3, 62_000, Some(20));
+        monitors.probe_contact(3, 62_000, Some(20), false);
         monitors.authenticated([127, 0, 0, 1].into());
         let last = monitors.view.last_contact_ms;
-        monitors.probe_contact(3, 63_000, Some(20));
+        monitors.probe_contact(3, 63_000, Some(20), false);
         assert_eq!(monitors.view.last_contact_ms, last);
         assert_eq!(monitors.view.expect_at_ms, None);
         assert_eq!(monitors.view.alert_at_ms, None);
@@ -438,6 +453,28 @@ mod tests {
             monitors.for_camera("b").unwrap().view.expect_at_ms,
             Some(21_000)
         );
+    }
+
+    #[test]
+    fn benchmark_deadline_follows_each_contact() {
+        let mut monitors = Monitors::default();
+        monitors.activate("a");
+        monitors.begin_probe(1, 10_000, Some(90), true);
+        assert!(monitors.view.benchmark_deadline);
+        assert_eq!(monitors.view.alert_at_ms, Some(160_000));
+        // An ordinary expectation on the next probe is no longer a benchmark.
+        monitors.probe_contact(1, 20_000, Some(30), false);
+        assert!(!monitors.view.benchmark_deadline);
+        monitors.probe_contact(1, 30_000, Some(30), true);
+        assert!(monitors.view.benchmark_deadline);
+        // Another session cannot change it; a cleared expectation clears it.
+        monitors.probe_contact(2, 40_000, Some(30), false);
+        assert!(monitors.view.benchmark_deadline);
+        monitors.probe_contact(1, 50_000, None, true);
+        assert!(!monitors.view.benchmark_deadline);
+        monitors.begin_probe(3, 60_000, Some(30), true);
+        monitors.authenticated([127, 0, 0, 1].into());
+        assert!(!monitors.view.benchmark_deadline);
     }
 
     #[test]

@@ -153,6 +153,13 @@ impl<'a> Connection<'a> {
     pub fn error(self, stage: Stage, error: &(dyn std::error::Error + 'static), value: u32) {
         self.emit(stage, Detail::classify(error), value);
     }
+    /// Authenticated metadata that failed validation, with its message.
+    pub fn rejected(self, stage: Stage, message: &str) {
+        self.emit(stage, Detail::InvalidMetadata, 0);
+        if let Some(core) = self.1 {
+            core.monitor().failure(stage.label(), message);
+        }
+    }
     pub fn emit(self, stage: Stage, detail: Detail, value: u32) {
         if self.1.is_some() {
             self.record(

@@ -227,10 +227,12 @@ impl<'a> Listener<'a> {
         }
         let offer = match request {
             Request::IdleProbe(contact) => {
-                shell
-                    .core
-                    .monitor()
-                    .begin_probe(conn.id(), received.time_ms, contact.seconds);
+                shell.core.monitor().begin_probe(
+                    conn.id(),
+                    received.time_ms,
+                    contact.seconds,
+                    contact.benchmark,
+                );
                 shell.refresh();
                 if !shell.stopped() {
                     self.probe.replace(Some(idle_probe::Worker::start(
@@ -474,7 +476,9 @@ fn read_offer(stream: &mut impl Read, session: &Session, conn: Connection<'_>) -
                     .inspect_err(|e| conn.error(Stage::ReadOffer, e, 0))?;
                 match frame.body {
                     Some(Body::IdleProbe(true)) if count == 0 => {
-                        return Ok(Request::IdleProbe(idle_probe::Contact::decode(&frame)?));
+                        let contact = idle_probe::Contact::decode(&frame)
+                            .inspect_err(|e| conn.rejected(Stage::ReadOffer, &e.to_string()))?;
+                        return Ok(Request::IdleProbe(contact));
                     }
                     Some(Body::Ready(true)) if count == 0 => return Ok(Request::Ready),
                     Some(Body::Offer(offer)) => return Ok(Request::Photo(offer)),

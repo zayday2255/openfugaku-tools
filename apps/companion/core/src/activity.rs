@@ -21,6 +21,8 @@ pub struct ActivityScreen {
     pub expect_at_ms: Option<i64>,
     /// Next contact plus the receiver's 60-second grace period.
     pub alert_at_ms: Option<i64>,
+    /// The expectation is a disconnected-idle benchmark deadline.
+    pub benchmark_deadline: bool,
     pub switched_to_wifi: bool,
     pub announced: bool,
     /// Consume the following hints once per revision, even across repeated views.
@@ -87,10 +89,12 @@ impl Activity {
         let contact = self.content.contact;
         let expect_at_ms = self.screen.expect_at_ms;
         let alert_at_ms = self.screen.alert_at_ms;
+        let benchmark_deadline = self.screen.benchmark_deadline;
         *self = Self::default();
         self.content.contact = contact;
         self.screen.expect_at_ms = expect_at_ms;
         self.screen.alert_at_ms = alert_at_ms;
+        self.screen.benchmark_deadline = benchmark_deadline;
         self.screen.revision = revision;
     }
 
@@ -148,10 +152,12 @@ impl Activity {
             .and_then(|ms| i64::try_from(ms).ok());
         if self.screen.expect_at_ms != delivery.expect_at_ms
             || self.screen.alert_at_ms != delivery.alert_at_ms
+            || self.screen.benchmark_deadline != delivery.benchmark_deadline
             || (contact.is_some() && self.content.contact != contact)
         {
             self.screen.expect_at_ms = delivery.expect_at_ms;
             self.screen.alert_at_ms = delivery.alert_at_ms;
+            self.screen.benchmark_deadline = delivery.benchmark_deadline;
             self.screen.revision = self.screen.revision.wrapping_add(1);
             self.screen.publish = delivery.current.is_none();
         }

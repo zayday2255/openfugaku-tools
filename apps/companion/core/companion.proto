@@ -29,10 +29,14 @@ message Frame {
   // Authenticated contact metadata, covered by the existing control tag.
   // Absent or zero clears; 1..3600 schedules the next contact in seconds.
   optional uint32 expect_contact_seconds = 12;
-  // Exactly 64 bytes: little-endian uint32 run, seconds, phase, error,
-  // elapsed_ms, waits, probes, replies, last_rtt_ms, link, worker_wakes,
-  // adc_start, adc_end, sample_count, wait_ms, heartbeat.
-  optional bytes idle_report = 13;
+  reserved 13;
+  // One disconnected-idle attempt record in an idle probe: exactly 128 bytes,
+  // 32 little-endian uint32 words starting with magic 0x42534d46 and
+  // version 1. Signed words: 9 (stock Wi-Fi status), 19 (best RSSI).
+  optional bytes benchmark_record = 14;
+  // Marks expect_contact_seconds as a benchmark deadline: a miss asks the
+  // phone owner to recover the hotspot instead of reporting overdue contact.
+  optional bool benchmark_expectation = 15;
   oneof body {
     bytes jpeg = 1;       // 1..131072 original bytes. No compression or escaping.
     Advisory advisory = 2;
